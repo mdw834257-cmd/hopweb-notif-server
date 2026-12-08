@@ -127,7 +127,34 @@ app.post('/v1/push', authAdmin, (req, res) => {
  * App polls pending items for a uid after a timestamp/id.
  * Query: uid (required), after (ms epoch, optional), afterId (optional)
  */
-app.get('/v1/pending', (req, res) => {
+/** User-app events (DM / follow post) — no admin key. Rate-limited lightly. */
+const eventHits = new Map();
+app.post('/v1/event', (req, res) => {
+  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?';
+  const now = Date.now();
+  const hits = (eventHits.get(ip) || []).filter((t) => now - t < 60000);
+  if (hits.length >= 30) return res.status(429).json({ ok: false, error: 'rate limit' });
+  hits.push(now); eventHits.set(ip, hits);
+
+  const title = String((req.body && req.body.title) || '').trim().slice(0, 120);
+  const body = String((req.body && (req.body.body || req.body.message)) || '').trim().slice(0, 500);
+  let uids = req.body && req.body.uids;
+  if (!Array.isArray(uids)) uids = req.body && req.body.toUid ? [req.body.toUid] : [];
+  uids = uids.map((u) => String(u).slice(0, 128)).filter(Boolean).slice(0, 50);
+  if (!title || !body || !uids.length) {
+    return res.status(400).json({ ok: false, error: 'title, body, uids/toUid required' });
+  }
+  const id = String((req.body && req.body.id) || require('crypto').randomBytes(10).toString('hex'));
+  if (store.notifications.some((n) => n.id === id)) {
+    return res.json({ ok: true, id, deduped: true });
+  }
+  store.notifications.push({ id, title, body, uids, createdAt: Date.now() });
+  trimStore();
+  saveStore(store);
+  res.json({ ok: true, id });
+});
+
+app.get('/v1/pending, (req, res) => {
   const uid = String(req.query.uid || '').trim().slice(0, 128);
   if (!uid) return res.status(400).json({ ok: false, error: 'uid required' });
   const after = parseInt(req.query.after || '0', 10) || 0;
