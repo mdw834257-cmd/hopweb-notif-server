@@ -1,8 +1,11 @@
 /**
- * HopWeb Notification Server
- * Admin POST /v1/push (API key). Apps poll GET /v1/pending.
- * User events POST /v1/event (no key, rate-limited).
- * Env: PORT, HOPWEB_NOTIF_KEY, MAX_ITEMS
+ * HopWeb Notification Server + optional FCM push
+ *
+ * Env:
+ *   PORT
+ *   HOPWEB_NOTIF_KEY          — admin Bearer for /v1/push
+ *   FIREBASE_SERVICE_ACCOUNT_JSON — full service-account JSON string (enables FCM)
+ *   MAX_ITEMS
  */
 
 const express = require('express');
@@ -43,6 +46,69 @@ function saveStore(store) {
 
 let store = loadStore();
 
+/* ---------- optional Firebase Admin (FCM) ---------- */
+let fcmReady = false;
+let admin = null;
+try {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (raw && String(raw).trim().length > 20) {
+    admin = require('firebase-admin');
+    const cred = JSON.parse(raw);
+    if (!admin.apps.length) {
+      admin.initializeApp({ credential: admin.credential.cert(cred) });
+    }
+    fcmReady = true;
+    console.log('FCM: firebase-admin ready');
+  } else {
+    console.warn('FCM: FIREBASE_SERVICE_ACCOUNT_JSON not set — poll-only mode');
+  }
+} catch (e) {
+  console.warn('FCM init failed:', e.message);
+  fcmReady = false;
+}
+
+async function sendFcmToUids(uids, title, body, id) {
+  if (!fcmReady || !admin) return { sent: 0, skipped: true };
+  const tokens = [];
+  const reg = store.registered || {};
+  if (!uids) {
+    Object.keys(reg).forEach((u) => {
+      if (reg[u] && reg[u].fcmToken) tokens.push(reg[u].fcmToken);
+    });
+  } else {
+    uids.forEach((u) => {
+      if (reg[u] && reg[u].fcmToken) tokens.push(reg[u].fcmToken);
+    });
+  }
+  const unique = [...new Set(tokens)].filter(Boolean).slice(0, 500);
+  if (!unique.length) return { sent: 0, reason: 'no tokens' };
+
+  try {
+    const res = await admin.messaging().sendEachForMulticast({
+      tokens: unique,
+      notification: { title: title, body: body },
+      data: {
+        title: String(title || ''),
+        body: String(body || ''),
+        id: String(id || '')
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          channelId: 'hopweb_messages',
+          sound: 'default',
+          defaultVibrateTimings: true
+        }
+      }
+    });
+    console.log('FCM sent', res.successCount, 'fail', res.failureCount);
+    return { sent: res.successCount, fail: res.failureCount };
+  } catch (e) {
+    console.warn('FCM send error', e.message);
+    return { sent: 0, error: e.message };
+  }
+}
+
 function authAdmin(req, res, next) {
   const h = req.headers.authorization || '';
   const key = h.startsWith('Bearer ') ? h.slice(7).trim() : (req.headers['x-api-key'] || '');
@@ -62,6 +128,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'hopweb-notif-server',
+    fcm: fcmReady,
     items: store.notifications.length,
     registered: Object.keys(store.registered || {}).length,
     ts: Date.now()
@@ -72,15 +139,18 @@ app.post('/v1/register', (req, res) => {
   const uid = String((req.body && req.body.uid) || '').trim().slice(0, 128);
   if (!uid) return res.status(400).json({ ok: false, error: 'uid required' });
   store.registered = store.registered || {};
+  const prev = store.registered[uid] || {};
+  const fcmToken = String((req.body && req.body.fcmToken) || prev.fcmToken || '').trim();
   store.registered[uid] = {
     at: Date.now(),
-    label: String((req.body && req.body.deviceLabel) || '').slice(0, 80)
+    label: String((req.body && req.body.deviceLabel) || prev.label || '').slice(0, 80),
+    fcmToken: fcmToken.slice(0, 4096)
   };
   saveStore(store);
-  res.json({ ok: true });
+  res.json({ ok: true, fcm: !!fcmToken });
 });
 
-app.post('/v1/push', authAdmin, (req, res) => {
+app.post('/v1/push', authAdmin, async (req, res) => {
   const title = String((req.body && req.body.title) || '').trim().slice(0, 120);
   const body = String((req.body && (req.body.body || req.body.message)) || '').trim().slice(0, 500);
   if (!title || !body) {
@@ -93,24 +163,17 @@ app.post('/v1/push', authAdmin, (req, res) => {
     uids = null;
   }
   const id = String((req.body && req.body.id) || crypto.randomBytes(12).toString('hex'));
-  if (store.notifications.some((n) => n.id === id)) {
-    return res.json({ ok: true, id, deduped: true });
+  if (!store.notifications.some((n) => n.id === id)) {
+    store.notifications.push({ id, title, body, uids, createdAt: Date.now() });
+    trimStore();
+    saveStore(store);
   }
-  const item = {
-    id,
-    title,
-    body,
-    uids,
-    createdAt: Date.now()
-  };
-  store.notifications.push(item);
-  trimStore();
-  saveStore(store);
-  res.json({ ok: true, id, createdAt: item.createdAt });
+  const fcm = await sendFcmToUids(uids, title, body, id);
+  res.json({ ok: true, id, fcm });
 });
 
 const eventHits = new Map();
-app.post('/v1/event', (req, res) => {
+app.post('/v1/event', async (req, res) => {
   const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?';
   const now = Date.now();
   const hits = (eventHits.get(ip) || []).filter((t) => now - t < 60000);
@@ -129,13 +192,13 @@ app.post('/v1/event', (req, res) => {
     return res.status(400).json({ ok: false, error: 'title, body, uids/toUid required' });
   }
   const id = String((req.body && req.body.id) || crypto.randomBytes(10).toString('hex'));
-  if (store.notifications.some((n) => n.id === id)) {
-    return res.json({ ok: true, id, deduped: true });
+  if (!store.notifications.some((n) => n.id === id)) {
+    store.notifications.push({ id, title, body, uids, createdAt: Date.now() });
+    trimStore();
+    saveStore(store);
   }
-  store.notifications.push({ id, title, body, uids, createdAt: Date.now() });
-  trimStore();
-  saveStore(store);
-  res.json({ ok: true, id });
+  const fcm = await sendFcmToUids(uids, title, body, id);
+  res.json({ ok: true, id, fcm });
 });
 
 app.get('/v1/pending', (req, res) => {
@@ -160,7 +223,7 @@ app.get('/v1/pending', (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log('hopweb-notif-server on :' + PORT);
+  console.log('hopweb-notif-server on :' + PORT, 'fcm=' + fcmReady);
   if (API_KEY === 'change-me-hopweb-notif-key') {
     console.warn('WARNING: set HOPWEB_NOTIF_KEY env var before production');
   }
