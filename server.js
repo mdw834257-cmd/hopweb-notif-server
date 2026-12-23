@@ -254,72 +254,125 @@ function usageKey(uid) {
 }
 
 async function callGemini(key, prompt) {
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(key);
-  const body = {
-    contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: { temperature: 0.4, maxOutputTokens: 8192 }
-  };
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  const j = await r.json();
-  if (!r.ok) throw new Error((j.error && j.error.message) || ('Gemini HTTP ' + r.status));
-  const text = (((j.candidates || [])[0] || {}).content || {}).parts;
-  const out = (text || []).map((p) => p.text || '').join('');
-  if (!out) throw new Error('Gemini empty response');
-  return { provider: 'gemini', text: out };
+  const models = [
+    'gemini-3.8-flash',
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-1.5-flash',
+    'gemini-1.5-flash-latest'
+  ];
+  let lastErr = 'Gemini failed';
+  for (const model of models) {
+    try {
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
+      const body = {
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 8192 }
+      };
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        lastErr = (j.error && j.error.message) || ('Gemini HTTP ' + r.status);
+        continue;
+      }
+      const text = (((j.candidates || [])[0] || {}).content || {}).parts;
+      const out = (text || []).map((p) => p.text || '').join('');
+      if (!out) { lastErr = 'Gemini empty'; continue; }
+      return { provider: 'gemini', text: out, model: model };
+    } catch (e) {
+      lastErr = e.message || String(e);
+    }
+  }
+  throw new Error(lastErr);
 }
 
 async function callGroq(key, prompt) {
-  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + key
-    },
-    body: JSON.stringify({
-      model: 'llama-3.3-70b-versatile',
-      temperature: 0.4,
-      max_tokens: 8000,
-      messages: [
-        { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
-        { role: 'user', content: prompt }
-      ]
-    })
-  });
-  const j = await r.json();
-  if (!r.ok) throw new Error((j.error && j.error.message) || ('Groq HTTP ' + r.status));
-  const out = (((j.choices || [])[0] || {}).message || {}).content || '';
-  if (!out) throw new Error('Groq empty response');
-  return { provider: 'groq', text: out };
+  const models = [
+    'llama-3.1-8b-instant',
+    'llama-3.1-70b-versatile',
+    'gemma2-9b-it',
+    'mixtral-8x7b-32768'
+  ];
+  let lastErr = 'Groq failed';
+  for (const model of models) {
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + key
+        },
+        body: JSON.stringify({
+          model: model,
+          temperature: 0.4,
+          max_tokens: 8000,
+          messages: [
+            { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
+            { role: 'user', content: prompt }
+          ]
+        })
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        lastErr = (j.error && j.error.message) || ('Groq HTTP ' + r.status);
+        continue;
+      }
+      const out = (((j.choices || [])[0] || {}).message || {}).content || '';
+      if (!out) { lastErr = 'Groq empty'; continue; }
+      return { provider: 'groq', text: out, model: model };
+    } catch (e) {
+      lastErr = e.message || String(e);
+    }
+  }
+  throw new Error(lastErr);
 }
 
 async function callOpenRouter(key, prompt) {
-  const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + key,
-      'HTTP-Referer': 'https://hopweb.app',
-      'X-Title': 'HopWeb'
-    },
-    body: JSON.stringify({
-      model: 'google/gemini-2.0-flash-exp:free',
-      temperature: 0.4,
-      max_tokens: 8000,
-      messages: [
-        { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
-        { role: 'user', content: prompt }
-      ]
-    })
-  });
-  const j = await r.json();
-  if (!r.ok) throw new Error((j.error && j.error.message) || ('OpenRouter HTTP ' + r.status));
-  const out = (((j.choices || [])[0] || {}).message || {}).content || '';
-  if (!out) throw new Error('OpenRouter empty response');
-  return { provider: 'openrouter', text: out };
+  const models = [
+    'google/gemini-2.5-flash-preview-05-20',
+    'google/gemini-flash-1.5',
+    'meta-llama/llama-3.1-8b-instruct:free',
+    'nvidia/nemotron-nano-9b-v2:free',
+    'openrouter/auto'
+  ];
+  let lastErr = 'OpenRouter failed';
+  for (const model of models) {
+    try {
+      const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + key,
+          'HTTP-Referer': 'https://hopweb.app',
+          'X-Title': 'HopWeb'
+        },
+        body: JSON.stringify({
+          model: model,
+          temperature: 0.4,
+          max_tokens: 8000,
+          messages: [
+            { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
+            { role: 'user', content: prompt }
+          ]
+        })
+      });
+      const j = await r.json();
+      if (!r.ok) {
+        lastErr = (j.error && j.error.message) || ('OpenRouter HTTP ' + r.status);
+        continue;
+      }
+      const out = (((j.choices || [])[0] || {}).message || {}).content || '';
+      if (!out) { lastErr = 'OpenRouter empty'; continue; }
+      return { provider: 'openrouter', text: out, model: model };
+    } catch (e) {
+      lastErr = e.message || String(e);
+    }
+  }
+  throw new Error(lastErr);
 }
 
 function buildSitePrompt(userPrompt, mode) {
