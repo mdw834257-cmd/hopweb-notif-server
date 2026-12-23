@@ -31,7 +31,7 @@ function loadStore() {
   } catch (e) {
     console.warn('store load failed', e.message);
   }
-  return { notifications: [], registered: {} };
+  return { notifications: [], registered: {}, ai: {}, aiUsage: {} };
 }
 
 function saveStore(store) {
@@ -129,6 +129,7 @@ app.get('/health', (_req, res) => {
     ok: true,
     service: 'hopweb-notif-server',
     fcm: fcmReady,
+    ai: !!(getAiConfig().geminiKey || getAiConfig().groqKey || getAiConfig().openrouterKey),
     items: store.notifications.length,
     registered: Object.keys(store.registered || {}).length,
     ts: Date.now()
@@ -221,6 +222,240 @@ app.get('/v1/pending', (req, res) => {
 
   res.json({ ok: true, items });
 });
+
+
+/* ---------- AI (keys set from Admin panel, never from APK) ---------- */
+function getAiConfig() {
+  if (!store.ai) store.ai = {};
+  const env = {
+    geminiKey: process.env.GEMINI_API_KEY || '',
+    groqKey: process.env.GROQ_API_KEY || '',
+    openrouterKey: process.env.OPENROUTER_API_KEY || ''
+  };
+  const a = store.ai;
+  return {
+    enabled: a.enabled !== false,
+    preferred: a.preferred || 'auto',
+    dailyLimit: Math.min(50, Math.max(1, parseInt(a.dailyLimit || '5', 10) || 5)),
+    geminiKey: (a.geminiKey || env.geminiKey || '').trim(),
+    groqKey: (a.groqKey || env.groqKey || '').trim(),
+    openrouterKey: (a.openrouterKey || env.openrouterKey || '').trim()
+  };
+}
+
+function maskKey(k) {
+  if (!k || k.length < 8) return k ? 'set' : '';
+  return k.slice(0, 4) + '…' + k.slice(-4);
+}
+
+function usageKey(uid) {
+  const day = new Date().toISOString().slice(0, 10);
+  return day + ':' + uid;
+}
+
+async function callGemini(key, prompt) {
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(key);
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { temperature: 0.4, maxOutputTokens: 8192 }
+  };
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error((j.error && j.error.message) || ('Gemini HTTP ' + r.status));
+  const text = (((j.candidates || [])[0] || {}).content || {}).parts;
+  const out = (text || []).map((p) => p.text || '').join('');
+  if (!out) throw new Error('Gemini empty response');
+  return { provider: 'gemini', text: out };
+}
+
+async function callGroq(key, prompt) {
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + key
+    },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0.4,
+      max_tokens: 8000,
+      messages: [
+        { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
+        { role: 'user', content: prompt }
+      ]
+    })
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error((j.error && j.error.message) || ('Groq HTTP ' + r.status));
+  const out = (((j.choices || [])[0] || {}).message || {}).content || '';
+  if (!out) throw new Error('Groq empty response');
+  return { provider: 'groq', text: out };
+}
+
+async function callOpenRouter(key, prompt) {
+  const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + key,
+      'HTTP-Referer': 'https://hopweb.app',
+      'X-Title': 'HopWeb'
+    },
+    body: JSON.stringify({
+      model: 'google/gemini-2.0-flash-exp:free',
+      temperature: 0.4,
+      max_tokens: 8000,
+      messages: [
+        { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
+        { role: 'user', content: prompt }
+      ]
+    })
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error((j.error && j.error.message) || ('OpenRouter HTTP ' + r.status));
+  const out = (((j.choices || [])[0] || {}).message || {}).content || '';
+  if (!out) throw new Error('OpenRouter empty response');
+  return { provider: 'openrouter', text: out };
+}
+
+function buildSitePrompt(userPrompt, mode) {
+  const m = mode || 'landing';
+  return (
+    'Create a complete single-file website as ONE index.html file (inline CSS + JS).\n' +
+    'Mode: ' + m + '\n' +
+    'User request: ' + String(userPrompt || '').slice(0, 1500) + '\n\n' +
+    'Rules:\n' +
+    '- Output ONLY the HTML document starting with <!DOCTYPE html>. No markdown fences.\n' +
+    '- Mobile-first, modern, beautiful UI, working buttons if needed.\n' +
+    '- No external paid APIs. CDN for fonts/icons OK.\n' +
+    '- Keep under ~25KB if possible.\n'
+  );
+}
+
+function extractHtml(text) {
+  let t = String(text || '').trim();
+  const fence = t.match(/```(?:html)?\s*([\s\S]*?)```/i);
+  if (fence) t = fence[1].trim();
+  const i = t.search(/<!DOCTYPE html>|<html[\s>]/i);
+  if (i >= 0) t = t.slice(i);
+  if (!/<\/html>/i.test(t) && /<html/i.test(t)) t += '\n</html>';
+  return t.slice(0, 120000);
+}
+
+app.get('/v1/ai/status', authAdmin, (req, res) => {
+  const c = getAiConfig();
+  res.json({
+    ok: true,
+    enabled: c.enabled,
+    preferred: c.preferred,
+    dailyLimit: c.dailyLimit,
+    gemini: !!c.geminiKey,
+    groq: !!c.groqKey,
+    openrouter: !!c.openrouterKey,
+    geminiMasked: maskKey(c.geminiKey),
+    groqMasked: maskKey(c.groqKey),
+    openrouterMasked: maskKey(c.openrouterKey)
+  });
+});
+
+app.post('/v1/ai/keys', authAdmin, (req, res) => {
+  if (!store.ai) store.ai = {};
+  const b = req.body || {};
+  if (typeof b.enabled === 'boolean') store.ai.enabled = b.enabled;
+  if (b.preferred) store.ai.preferred = String(b.preferred).slice(0, 20);
+  if (b.dailyLimit != null) store.ai.dailyLimit = Math.min(50, Math.max(1, parseInt(b.dailyLimit, 10) || 5));
+  // empty string = clear; undefined = leave unchanged; non-empty = set
+  if (typeof b.geminiKey === 'string') store.ai.geminiKey = b.geminiKey.trim().slice(0, 300);
+  if (typeof b.groqKey === 'string') store.ai.groqKey = b.groqKey.trim().slice(0, 300);
+  if (typeof b.openrouterKey === 'string') store.ai.openrouterKey = b.openrouterKey.trim().slice(0, 300);
+  saveStore(store);
+  const c = getAiConfig();
+  res.json({
+    ok: true,
+    enabled: c.enabled,
+    preferred: c.preferred,
+    dailyLimit: c.dailyLimit,
+    gemini: !!c.geminiKey,
+    groq: !!c.groqKey,
+    openrouter: !!c.openrouterKey
+  });
+});
+
+app.post('/v1/ai/generate', async (req, res) => {
+  try {
+    const c = getAiConfig();
+    if (!c.enabled) return res.status(503).json({ ok: false, error: 'AI disabled by admin' });
+
+    const uid = String((req.body && req.body.uid) || '').trim().slice(0, 128);
+    const prompt = String((req.body && req.body.prompt) || '').trim().slice(0, 1500);
+    const mode = String((req.body && req.body.mode) || 'landing').slice(0, 40);
+    if (!uid || !prompt) return res.status(400).json({ ok: false, error: 'uid and prompt required' });
+
+    if (!store.aiUsage) store.aiUsage = {};
+    const uk = usageKey(uid);
+    const used = store.aiUsage[uk] || 0;
+    if (used >= c.dailyLimit) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Daily AI limit reached (' + c.dailyLimit + '). Try tomorrow or ask admin to raise limit.'
+      });
+    }
+
+    const fullPrompt = buildSitePrompt(prompt, mode);
+    let result = null;
+    const order = [];
+    if (c.preferred === 'gemini' && c.geminiKey) order.push('gemini');
+    else if (c.preferred === 'groq' && c.groqKey) order.push('groq');
+    else if (c.preferred === 'openrouter' && c.openrouterKey) order.push('openrouter');
+    // auto fallback chain
+    ['gemini', 'groq', 'openrouter'].forEach((p) => {
+      if (order.indexOf(p) < 0) order.push(p);
+    });
+
+    const errors = [];
+    for (const p of order) {
+      try {
+        if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
+        else if (p === 'groq' && c.groqKey) result = await callGroq(c.groqKey, fullPrompt);
+        else if (p === 'openrouter' && c.openrouterKey) result = await callOpenRouter(c.openrouterKey, fullPrompt);
+        if (result) break;
+      } catch (e) {
+        errors.push(p + ': ' + (e.message || e));
+      }
+    }
+
+    if (!result) {
+      return res.status(502).json({
+        ok: false,
+        error: 'All AI providers failed. Set keys in Admin → AI Settings. ' + errors.slice(0, 3).join(' | ')
+      });
+    }
+
+    store.aiUsage[uk] = used + 1;
+    // prune old usage keys occasionally
+    const keys = Object.keys(store.aiUsage);
+    if (keys.length > 5000) {
+      keys.slice(0, keys.length - 4000).forEach((k) => delete store.aiUsage[k]);
+    }
+    saveStore(store);
+
+    const html = extractHtml(result.text);
+    res.json({
+      ok: true,
+      provider: result.provider,
+      html,
+      used: used + 1,
+      limit: c.dailyLimit
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
 
 app.listen(PORT, () => {
   console.log('hopweb-notif-server on :' + PORT, 'fcm=' + fcmReady);
