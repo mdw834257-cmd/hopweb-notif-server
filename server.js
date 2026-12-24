@@ -254,13 +254,38 @@ function usageKey(uid) {
 }
 
 async function callGemini(key, prompt) {
-  const models = [
-    'gemini-3.8-flash',
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-1.5-flash',
-    'gemini-1.5-flash-latest'
-  ];
+  // Discover models that actually support generateContent for this key
+  let models = [];
+  try {
+    const lr = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(key));
+    const lj = await lr.json();
+    if (lr.ok && Array.isArray(lj.models)) {
+      models = lj.models
+        .filter((m) => {
+          const methods = m.supportedGenerationMethods || m.supported_generation_methods || [];
+          return methods.indexOf('generateContent') >= 0;
+        })
+        .map((m) => String(m.name || '').replace(/^models\//, ''))
+        .filter(Boolean);
+      // Prefer flash / pro style models first
+      models.sort((a, b) => {
+        const score = (n) => {
+          let s = 0;
+          if (/flash/i.test(n)) s += 5;
+          if (/3\.8|2\.5|2\.0|1\.5/i.test(n)) s += 3;
+          if (/pro/i.test(n)) s += 2;
+          if (/embed|tts|image|vision/i.test(n)) s -= 10;
+          return s;
+        };
+        return score(b) - score(a);
+      });
+    }
+  } catch (e) {}
+  if (!models.length) {
+    models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-pro', 'gemini-2.0-flash'];
+  }
+  // Try top few only
+  models = models.slice(0, 8);
   let lastErr = 'Gemini failed';
   for (const model of models) {
     try {
@@ -291,11 +316,13 @@ async function callGemini(key, prompt) {
 }
 
 async function callGroq(key, prompt) {
+  // Only currently supported Groq models (no decommissioned mixtral etc.)
   const models = [
     'llama-3.1-8b-instant',
+    'llama-3.3-70b-versatile',
     'llama-3.1-70b-versatile',
     'gemma2-9b-it',
-    'mixtral-8x7b-32768'
+    'qwen/qwen3-32b'
   ];
   let lastErr = 'Groq failed';
   for (const model of models) {
@@ -332,12 +359,14 @@ async function callGroq(key, prompt) {
 }
 
 async function callOpenRouter(key, prompt) {
+  // Prefer free-tier model IDs only (paid needs credits)
   const models = [
-    'google/gemini-2.5-flash-preview-05-20',
-    'google/gemini-flash-1.5',
+    'openrouter/auto',
+    'meta-llama/llama-3.3-70b-instruct:free',
     'meta-llama/llama-3.1-8b-instruct:free',
-    'nvidia/nemotron-nano-9b-v2:free',
-    'openrouter/auto'
+    'google/gemma-3-4b-it:free',
+    'mistralai/mistral-7b-instruct:free',
+    'qwen/qwen3-4b:free'
   ];
   let lastErr = 'OpenRouter failed';
   for (const model of models) {
