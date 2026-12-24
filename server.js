@@ -285,14 +285,14 @@ async function callGemini(key, prompt) {
     models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-pro', 'gemini-2.0-flash'];
   }
   // Try top few only
-  models = models.slice(0, 8);
+  models = models.slice(0, 3); // speed: try top 3 only
   let lastErr = 'Gemini failed';
   for (const model of models) {
     try {
       const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
       const body = {
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 8192 }
+        generationConfig: { temperature: 0.35, maxOutputTokens: 4096 }
       };
       const r = await fetch(url, {
         method: 'POST',
@@ -320,9 +320,7 @@ async function callGroq(key, prompt) {
   const models = [
     'llama-3.1-8b-instant',
     'llama-3.3-70b-versatile',
-    'llama-3.1-70b-versatile',
-    'gemma2-9b-it',
-    'qwen/qwen3-32b'
+    'gemma2-9b-it'
   ];
   let lastErr = 'Groq failed';
   for (const model of models) {
@@ -336,7 +334,7 @@ async function callGroq(key, prompt) {
         body: JSON.stringify({
           model: model,
           temperature: 0.4,
-          max_tokens: 8000,
+          max_tokens: 4096,
           messages: [
             { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
             { role: 'user', content: prompt }
@@ -382,7 +380,7 @@ async function callOpenRouter(key, prompt) {
         body: JSON.stringify({
           model: model,
           temperature: 0.4,
-          max_tokens: 8000,
+          max_tokens: 4096,
           messages: [
             { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
             { role: 'user', content: prompt }
@@ -546,12 +544,14 @@ app.post('/v1/ai/chat', async (req, res) => {
     if (!c.enabled) return res.status(503).json({ ok: false, error: 'AI disabled by admin' });
 
     const uid = String((req.body && req.body.uid) || '').trim().slice(0, 128);
-    const message = String((req.body && req.body.message) || '').trim().slice(0, 4000);
+    const message = String((req.body && req.body.message) || '').trim().slice(0, 2500);
     const action = String((req.body && req.body.action) || 'chat').slice(0, 40);
-    const preferred = String((req.body && req.body.preferred) || c.preferred || 'auto').slice(0, 20);
+    let preferred = String((req.body && req.body.preferred) || c.preferred || 'auto').slice(0, 20);
     const fileName = String((req.body && req.body.fileName) || '').slice(0, 120);
-    const fileContent = String((req.body && req.body.fileContent) || '').slice(0, 40000);
-    const projectHint = String((req.body && req.body.projectHint) || '').slice(0, 500);
+    // Keep context short for speed (chat especially)
+    const maxCtx = action === 'chat' ? 4000 : 10000;
+    const fileContent = String((req.body && req.body.fileContent) || '').slice(0, maxCtx);
+    const projectHint = String((req.body && req.body.projectHint) || '').slice(0, 200);
     if (!uid || !message) return res.status(400).json({ ok: false, error: 'uid and message required' });
 
     if (!store.aiUsage) store.aiUsage = {};
@@ -560,17 +560,23 @@ app.post('/v1/ai/chat', async (req, res) => {
     if (used >= c.dailyLimit) {
       return res.status(429).json({
         ok: false,
-        error: 'Daily AI limit reached (' + c.dailyLimit + '). Try tomorrow.'
+        error: 'Daily AI limit reached (' + c.dailyLimit + '). Try tomorrow.',
+        ms: 0
       });
     }
 
-    let systemBits = 'You are HopWeb AI — a senior web developer assistant inside a mobile website builder.\n';
-    systemBits += 'Help with HTML/CSS/JS, fix bugs, explain code, generate pages/files.\n';
-    if (action === 'fix') systemBits += 'Focus on fixing the provided file. Return the FULL fixed file when possible, inside ```html or ```css or ```js fences.\n';
-    if (action === 'generate') systemBits += 'Generate complete working code. Prefer a single file when reasonable.\n';
+    // Fast path: for simple chat prefer Groq first (usually fastest free tier)
+    if (preferred === 'auto' && action === 'chat' && c.groqKey) preferred = 'groq';
+    else if (preferred === 'auto' && c.geminiKey) preferred = 'gemini';
+
+    let systemBits =
+      'HopWeb AI: expert web dev helper. Be concise. Prefer working HTML/CSS/JS.\n' +
+      'If returning a full file, put it in one ```html (or css/js) code block.\n';
+    if (action === 'fix') systemBits += 'Fix the file. Return FULL fixed file in a code fence.\n';
+    if (action === 'generate') systemBits += 'Generate complete working code in a code fence.\n';
     if (projectHint) systemBits += 'Project: ' + projectHint + '\n';
-    if (fileName) systemBits += 'Current file: ' + fileName + '\n';
-    if (fileContent) systemBits += 'File content (truncated):\n' + fileContent.slice(0, 12000) + '\n';
+    if (fileName) systemBits += 'File: ' + fileName + '\n';
+    if (fileContent) systemBits += 'Content:\n' + fileContent + '\n';
 
     const fullPrompt = systemBits + '\nUser: ' + message;
 
@@ -578,14 +584,16 @@ app.post('/v1/ai/chat', async (req, res) => {
     if (preferred === 'gemini' && c.geminiKey) order.push('gemini');
     else if (preferred === 'groq' && c.groqKey) order.push('groq');
     else if (preferred === 'openrouter' && c.openrouterKey) order.push('openrouter');
-    ['gemini', 'groq', 'openrouter'].forEach((p) => {
+    // fallback — for speed try at most 2 providers
+    ['groq', 'gemini', 'openrouter'].forEach((p) => {
       if (order.indexOf(p) < 0) order.push(p);
     });
+    const tryOrder = order.slice(0, 2);
 
     const t0 = Date.now();
     let result = null;
     const errors = [];
-    for (const p of order) {
+    for (const p of tryOrder) {
       try {
         if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
         else if (p === 'groq' && c.groqKey) result = await callGroq(c.groqKey, fullPrompt);
@@ -600,7 +608,7 @@ app.post('/v1/ai/chat', async (req, res) => {
     if (!result) {
       return res.status(502).json({
         ok: false,
-        error: 'All AI providers failed. ' + errors.slice(0, 3).join(' | '),
+        error: 'AI failed. ' + errors.slice(0, 2).join(' | '),
         ms
       });
     }
