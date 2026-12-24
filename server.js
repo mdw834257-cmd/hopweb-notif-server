@@ -539,6 +539,90 @@ app.post('/v1/ai/generate', async (req, res) => {
 });
 
 
+
+app.post('/v1/ai/chat', async (req, res) => {
+  try {
+    const c = getAiConfig();
+    if (!c.enabled) return res.status(503).json({ ok: false, error: 'AI disabled by admin' });
+
+    const uid = String((req.body && req.body.uid) || '').trim().slice(0, 128);
+    const message = String((req.body && req.body.message) || '').trim().slice(0, 4000);
+    const action = String((req.body && req.body.action) || 'chat').slice(0, 40);
+    const preferred = String((req.body && req.body.preferred) || c.preferred || 'auto').slice(0, 20);
+    const fileName = String((req.body && req.body.fileName) || '').slice(0, 120);
+    const fileContent = String((req.body && req.body.fileContent) || '').slice(0, 40000);
+    const projectHint = String((req.body && req.body.projectHint) || '').slice(0, 500);
+    if (!uid || !message) return res.status(400).json({ ok: false, error: 'uid and message required' });
+
+    if (!store.aiUsage) store.aiUsage = {};
+    const uk = usageKey(uid);
+    const used = store.aiUsage[uk] || 0;
+    if (used >= c.dailyLimit) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Daily AI limit reached (' + c.dailyLimit + '). Try tomorrow.'
+      });
+    }
+
+    let systemBits = 'You are HopWeb AI — a senior web developer assistant inside a mobile website builder.\n';
+    systemBits += 'Help with HTML/CSS/JS, fix bugs, explain code, generate pages/files.\n';
+    if (action === 'fix') systemBits += 'Focus on fixing the provided file. Return the FULL fixed file when possible, inside ```html or ```css or ```js fences.\n';
+    if (action === 'generate') systemBits += 'Generate complete working code. Prefer a single file when reasonable.\n';
+    if (projectHint) systemBits += 'Project: ' + projectHint + '\n';
+    if (fileName) systemBits += 'Current file: ' + fileName + '\n';
+    if (fileContent) systemBits += 'File content (truncated):\n' + fileContent.slice(0, 12000) + '\n';
+
+    const fullPrompt = systemBits + '\nUser: ' + message;
+
+    const order = [];
+    if (preferred === 'gemini' && c.geminiKey) order.push('gemini');
+    else if (preferred === 'groq' && c.groqKey) order.push('groq');
+    else if (preferred === 'openrouter' && c.openrouterKey) order.push('openrouter');
+    ['gemini', 'groq', 'openrouter'].forEach((p) => {
+      if (order.indexOf(p) < 0) order.push(p);
+    });
+
+    const t0 = Date.now();
+    let result = null;
+    const errors = [];
+    for (const p of order) {
+      try {
+        if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
+        else if (p === 'groq' && c.groqKey) result = await callGroq(c.groqKey, fullPrompt);
+        else if (p === 'openrouter' && c.openrouterKey) result = await callOpenRouter(c.openrouterKey, fullPrompt);
+        if (result) break;
+      } catch (e) {
+        errors.push(p + ': ' + (e.message || e));
+      }
+    }
+    const ms = Date.now() - t0;
+
+    if (!result) {
+      return res.status(502).json({
+        ok: false,
+        error: 'All AI providers failed. ' + errors.slice(0, 3).join(' | '),
+        ms
+      });
+    }
+
+    store.aiUsage[uk] = used + 1;
+    saveStore(store);
+
+    res.json({
+      ok: true,
+      reply: result.text,
+      provider: result.provider,
+      model: result.model || '',
+      used: used + 1,
+      limit: c.dailyLimit,
+      ms
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
+
 app.listen(PORT, () => {
   console.log('hopweb-notif-server on :' + PORT, 'fcm=' + fcmReady);
   if (API_KEY === 'change-me-hopweb-notif-key') {
