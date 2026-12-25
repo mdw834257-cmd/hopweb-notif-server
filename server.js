@@ -316,9 +316,9 @@ function usageKey(uid) {
 
 async function callGemini(key, prompt) {
   // No ListModels round-trip (slow). Try 1–2 known fast models only.
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-3.8-flash'];
+  const models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest'];
   let lastErr = 'Gemini failed';
-  for (const model of models.slice(0, 2)) {
+  for (const model of models) {
     try {
       const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
       const body = {
@@ -348,7 +348,7 @@ async function callGemini(key, prompt) {
 
 async function callGroq(key, prompt) {
   // Single fastest model first — only fallback once
-  const models = ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'];
+  const models = ['llama-3.1-8b-instant', 'gemma2-9b-it', 'llama3-8b-8192', 'llama-3.1-70b-versatile'];
   let lastErr = 'Groq failed';
   for (const model of models) {
     try {
