@@ -224,7 +224,68 @@ app.get('/v1/pending', (req, res) => {
 });
 
 
-/* ---------- AI (keys set from Admin panel, never from APK) ---------- */
+/* ---------- AI (keys: memory + Firestore permanent + env fallback) ---------- */
+/* Render free disk is wiped on sleep/redeploy — keys in store.json alone vanish.
+   We persist to Firestore system_config/ai_settings when FIREBASE_SERVICE_ACCOUNT_JSON is set. */
+
+let _aiFsLoaded = false;
+let _aiFsLoading = null;
+
+async function loadAiFromFirestore() {
+  if (!fcmReady || !admin) return false;
+  try {
+    const snap = await admin.firestore().collection('system_config').doc('ai_settings').get();
+    if (!snap.exists) return false;
+    const d = snap.data() || {};
+    if (!store.ai) store.ai = {};
+    if (typeof d.enabled === 'boolean') store.ai.enabled = d.enabled;
+    if (d.preferred) store.ai.preferred = String(d.preferred);
+    if (d.dailyLimit != null) store.ai.dailyLimit = parseInt(d.dailyLimit, 10) || 5;
+    if (typeof d.geminiKey === 'string' && d.geminiKey) store.ai.geminiKey = d.geminiKey;
+    if (typeof d.groqKey === 'string' && d.groqKey) store.ai.groqKey = d.groqKey;
+    if (typeof d.openrouterKey === 'string' && d.openrouterKey) store.ai.openrouterKey = d.openrouterKey;
+    saveStore(store);
+    _aiFsLoaded = true;
+    console.log('AI: loaded keys from Firestore system_config/ai_settings');
+    return true;
+  } catch (e) {
+    console.warn('AI Firestore load failed:', e.message);
+    return false;
+  }
+}
+
+async function saveAiToFirestore() {
+  if (!fcmReady || !admin) return false;
+  try {
+    const a = store.ai || {};
+    await admin.firestore().collection('system_config').doc('ai_settings').set({
+      enabled: a.enabled !== false,
+      preferred: a.preferred || 'auto',
+      dailyLimit: a.dailyLimit || 5,
+      geminiKey: a.geminiKey || '',
+      groqKey: a.groqKey || '',
+      openrouterKey: a.openrouterKey || '',
+      updatedAt: Date.now()
+    }, { merge: true });
+    console.log('AI: saved keys to Firestore');
+    return true;
+  } catch (e) {
+    console.warn('AI Firestore save failed:', e.message);
+    return false;
+  }
+}
+
+async function ensureAiLoaded() {
+  if (_aiFsLoaded) return;
+  if (!fcmReady || !admin) return;
+  if (_aiFsLoading) return _aiFsLoading;
+  _aiFsLoading = loadAiFromFirestore().finally(() => { _aiFsLoading = null; });
+  return _aiFsLoading;
+}
+
+// boot load
+setTimeout(() => { ensureAiLoaded().catch(() => {}); }, 1500);
+
 function getAiConfig() {
   if (!store.ai) store.ai = {};
   const env = {
@@ -254,45 +315,15 @@ function usageKey(uid) {
 }
 
 async function callGemini(key, prompt) {
-  // Discover models that actually support generateContent for this key
-  let models = [];
-  try {
-    const lr = await fetch('https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(key));
-    const lj = await lr.json();
-    if (lr.ok && Array.isArray(lj.models)) {
-      models = lj.models
-        .filter((m) => {
-          const methods = m.supportedGenerationMethods || m.supported_generation_methods || [];
-          return methods.indexOf('generateContent') >= 0;
-        })
-        .map((m) => String(m.name || '').replace(/^models\//, ''))
-        .filter(Boolean);
-      // Prefer flash / pro style models first
-      models.sort((a, b) => {
-        const score = (n) => {
-          let s = 0;
-          if (/flash/i.test(n)) s += 5;
-          if (/3\.8|2\.5|2\.0|1\.5/i.test(n)) s += 3;
-          if (/pro/i.test(n)) s += 2;
-          if (/embed|tts|image|vision/i.test(n)) s -= 10;
-          return s;
-        };
-        return score(b) - score(a);
-      });
-    }
-  } catch (e) {}
-  if (!models.length) {
-    models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-pro', 'gemini-2.0-flash'];
-  }
-  // Try top few only
-  models = models.slice(0, 3); // speed: try top 3 only
+  // No ListModels round-trip (slow). Try 1–2 known fast models only.
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-3.8-flash'];
   let lastErr = 'Gemini failed';
-  for (const model of models) {
+  for (const model of models.slice(0, 2)) {
     try {
       const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
       const body = {
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.35, maxOutputTokens: 4096 }
+        generationConfig: { temperature: 0.3, maxOutputTokens: 3072 }
       };
       const r = await fetch(url, {
         method: 'POST',
@@ -316,12 +347,8 @@ async function callGemini(key, prompt) {
 }
 
 async function callGroq(key, prompt) {
-  // Only currently supported Groq models (no decommissioned mixtral etc.)
-  const models = [
-    'llama-3.1-8b-instant',
-    'llama-3.3-70b-versatile',
-    'gemma2-9b-it'
-  ];
+  // Single fastest model first — only fallback once
+  const models = ['llama-3.1-8b-instant', 'llama-3.3-70b-versatile'];
   let lastErr = 'Groq failed';
   for (const model of models) {
     try {
@@ -333,10 +360,10 @@ async function callGroq(key, prompt) {
         },
         body: JSON.stringify({
           model: model,
-          temperature: 0.4,
-          max_tokens: 4096,
+          temperature: 0.3,
+          max_tokens: 3072,
           messages: [
-            { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
+            { role: 'system', content: 'Expert web developer. Be brief. Full files in one code fence.' },
             { role: 'user', content: prompt }
           ]
         })
@@ -357,15 +384,7 @@ async function callGroq(key, prompt) {
 }
 
 async function callOpenRouter(key, prompt) {
-  // Prefer free-tier model IDs only (paid needs credits)
-  const models = [
-    'openrouter/auto',
-    'meta-llama/llama-3.3-70b-instruct:free',
-    'meta-llama/llama-3.1-8b-instruct:free',
-    'google/gemma-3-4b-it:free',
-    'mistralai/mistral-7b-instruct:free',
-    'qwen/qwen3-4b:free'
-  ];
+  const models = ['meta-llama/llama-3.1-8b-instruct:free', 'openrouter/auto'];
   let lastErr = 'OpenRouter failed';
   for (const model of models) {
     try {
@@ -379,10 +398,10 @@ async function callOpenRouter(key, prompt) {
         },
         body: JSON.stringify({
           model: model,
-          temperature: 0.4,
-          max_tokens: 4096,
+          temperature: 0.3,
+          max_tokens: 3072,
           messages: [
-            { role: 'system', content: 'You are a senior web developer. Output only code unless asked otherwise.' },
+            { role: 'system', content: 'Expert web developer. Be brief. Full files in one code fence.' },
             { role: 'user', content: prompt }
           ]
         })
@@ -405,14 +424,10 @@ async function callOpenRouter(key, prompt) {
 function buildSitePrompt(userPrompt, mode) {
   const m = mode || 'landing';
   return (
-    'Create a complete single-file website as ONE index.html file (inline CSS + JS).\n' +
+    'Create ONE complete index.html (inline CSS+JS).\n' +
     'Mode: ' + m + '\n' +
-    'User request: ' + String(userPrompt || '').slice(0, 1500) + '\n\n' +
-    'Rules:\n' +
-    '- Output ONLY the HTML document starting with <!DOCTYPE html>. No markdown fences.\n' +
-    '- Mobile-first, modern, beautiful UI, working buttons if needed.\n' +
-    '- No external paid APIs. CDN for fonts/icons OK.\n' +
-    '- Keep under ~25KB if possible.\n'
+    'Request: ' + String(userPrompt || '').slice(0, 800) + '\n' +
+    'Rules: mobile-first, modern UI, no markdown fences, start with <!DOCTYPE html>, keep short.\n'
   );
 }
 
@@ -426,7 +441,8 @@ function extractHtml(text) {
   return t.slice(0, 120000);
 }
 
-app.get('/v1/ai/status', authAdmin, (req, res) => {
+app.get('/v1/ai/status', authAdmin, async (req, res) => {
+  try { await ensureAiLoaded(); } catch (e) {}
   const c = getAiConfig();
   res.json({
     ok: true,
@@ -438,21 +454,23 @@ app.get('/v1/ai/status', authAdmin, (req, res) => {
     openrouter: !!c.openrouterKey,
     geminiMasked: maskKey(c.geminiKey),
     groqMasked: maskKey(c.groqKey),
-    openrouterMasked: maskKey(c.openrouterKey)
+    openrouterMasked: maskKey(c.openrouterKey),
+    persisted: !!(fcmReady && admin)
   });
 });
 
-app.post('/v1/ai/keys', authAdmin, (req, res) => {
+app.post('/v1/ai/keys', authAdmin, async (req, res) => {
+  try { await ensureAiLoaded(); } catch (e) {}
   if (!store.ai) store.ai = {};
   const b = req.body || {};
   if (typeof b.enabled === 'boolean') store.ai.enabled = b.enabled;
   if (b.preferred) store.ai.preferred = String(b.preferred).slice(0, 20);
   if (b.dailyLimit != null) store.ai.dailyLimit = Math.min(50, Math.max(1, parseInt(b.dailyLimit, 10) || 5));
-  // empty string = clear; undefined = leave unchanged; non-empty = set
   if (typeof b.geminiKey === 'string') store.ai.geminiKey = b.geminiKey.trim().slice(0, 300);
   if (typeof b.groqKey === 'string') store.ai.groqKey = b.groqKey.trim().slice(0, 300);
   if (typeof b.openrouterKey === 'string') store.ai.openrouterKey = b.openrouterKey.trim().slice(0, 300);
   saveStore(store);
+  const fsOk = await saveAiToFirestore();
   const c = getAiConfig();
   res.json({
     ok: true,
@@ -461,17 +479,19 @@ app.post('/v1/ai/keys', authAdmin, (req, res) => {
     dailyLimit: c.dailyLimit,
     gemini: !!c.geminiKey,
     groq: !!c.groqKey,
-    openrouter: !!c.openrouterKey
+    openrouter: !!c.openrouterKey,
+    persisted: fsOk
   });
 });
 
 app.post('/v1/ai/generate', async (req, res) => {
   try {
+    try { await ensureAiLoaded(); } catch (e) {}
     const c = getAiConfig();
     if (!c.enabled) return res.status(503).json({ ok: false, error: 'AI disabled by admin' });
 
     const uid = String((req.body && req.body.uid) || '').trim().slice(0, 128);
-    const prompt = String((req.body && req.body.prompt) || '').trim().slice(0, 1500);
+    const prompt = String((req.body && req.body.prompt) || '').trim().slice(0, 1000);
     const mode = String((req.body && req.body.mode) || 'landing').slice(0, 40);
     if (!uid || !prompt) return res.status(400).json({ ok: false, error: 'uid and prompt required' });
 
@@ -491,13 +511,12 @@ app.post('/v1/ai/generate', async (req, res) => {
     if (c.preferred === 'gemini' && c.geminiKey) order.push('gemini');
     else if (c.preferred === 'groq' && c.groqKey) order.push('groq');
     else if (c.preferred === 'openrouter' && c.openrouterKey) order.push('openrouter');
-    // auto fallback chain
-    ['gemini', 'groq', 'openrouter'].forEach((p) => {
+    ['groq', 'gemini', 'openrouter'].forEach((p) => {
       if (order.indexOf(p) < 0) order.push(p);
     });
 
     const errors = [];
-    for (const p of order) {
+    for (const p of order.slice(0, 2)) {
       try {
         if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
         else if (p === 'groq' && c.groqKey) result = await callGroq(c.groqKey, fullPrompt);
@@ -516,17 +535,13 @@ app.post('/v1/ai/generate', async (req, res) => {
     }
 
     store.aiUsage[uk] = used + 1;
-    // prune old usage keys occasionally
-    const keys = Object.keys(store.aiUsage);
-    if (keys.length > 5000) {
-      keys.slice(0, keys.length - 4000).forEach((k) => delete store.aiUsage[k]);
-    }
     saveStore(store);
 
     const html = extractHtml(result.text);
     res.json({
       ok: true,
       provider: result.provider,
+      model: result.model || '',
       html,
       used: used + 1,
       limit: c.dailyLimit
@@ -536,22 +551,20 @@ app.post('/v1/ai/generate', async (req, res) => {
   }
 });
 
-
-
 app.post('/v1/ai/chat', async (req, res) => {
   try {
+    try { await ensureAiLoaded(); } catch (e) {}
     const c = getAiConfig();
     if (!c.enabled) return res.status(503).json({ ok: false, error: 'AI disabled by admin' });
 
     const uid = String((req.body && req.body.uid) || '').trim().slice(0, 128);
-    const message = String((req.body && req.body.message) || '').trim().slice(0, 2500);
+    const message = String((req.body && req.body.message) || '').trim().slice(0, 2000);
     const action = String((req.body && req.body.action) || 'chat').slice(0, 40);
     let preferred = String((req.body && req.body.preferred) || c.preferred || 'auto').slice(0, 20);
     const fileName = String((req.body && req.body.fileName) || '').slice(0, 120);
-    // Keep context short for speed (chat especially)
-    const maxCtx = action === 'chat' ? 4000 : 10000;
+    const maxCtx = action === 'chat' ? 3000 : 8000;
     const fileContent = String((req.body && req.body.fileContent) || '').slice(0, maxCtx);
-    const projectHint = String((req.body && req.body.projectHint) || '').slice(0, 200);
+    const projectHint = String((req.body && req.body.projectHint) || '').slice(0, 120);
     if (!uid || !message) return res.status(400).json({ ok: false, error: 'uid and message required' });
 
     if (!store.aiUsage) store.aiUsage = {};
@@ -565,17 +578,16 @@ app.post('/v1/ai/chat', async (req, res) => {
       });
     }
 
-    // Fast path: for simple chat prefer Groq first (usually fastest free tier)
-    if (preferred === 'auto' && action === 'chat' && c.groqKey) preferred = 'groq';
+    // Speed: always prefer Groq when available on auto/chat
+    if ((preferred === 'auto' || preferred === '') && c.groqKey) preferred = 'groq';
     else if (preferred === 'auto' && c.geminiKey) preferred = 'gemini';
 
     let systemBits =
-      'HopWeb AI: expert web dev helper. Be concise. Prefer working HTML/CSS/JS.\n' +
-      'If returning a full file, put it in one ```html (or css/js) code block.\n';
-    if (action === 'fix') systemBits += 'Fix the file. Return FULL fixed file in a code fence.\n';
-    if (action === 'generate') systemBits += 'Generate complete working code in a code fence.\n';
-    if (projectHint) systemBits += 'Project: ' + projectHint + '\n';
-    if (fileName) systemBits += 'File: ' + fileName + '\n';
+      'HopWeb AI. Expert web dev. Be short. Put full files in one code fence.\n';
+    if (action === 'fix') systemBits += 'Fix file. Return FULL fixed file in fence.\n';
+    if (action === 'generate') systemBits += 'Generate working code in fence.\n';
+    if (projectHint) systemBits += 'Project:' + projectHint + '\n';
+    if (fileName) systemBits += 'File:' + fileName + '\n';
     if (fileContent) systemBits += 'Content:\n' + fileContent + '\n';
 
     const fullPrompt = systemBits + '\nUser: ' + message;
@@ -584,11 +596,10 @@ app.post('/v1/ai/chat', async (req, res) => {
     if (preferred === 'gemini' && c.geminiKey) order.push('gemini');
     else if (preferred === 'groq' && c.groqKey) order.push('groq');
     else if (preferred === 'openrouter' && c.openrouterKey) order.push('openrouter');
-    // fallback — for speed try at most 2 providers
     ['groq', 'gemini', 'openrouter'].forEach((p) => {
       if (order.indexOf(p) < 0) order.push(p);
     });
-    const tryOrder = order.slice(0, 2);
+    const tryOrder = order.slice(0, 1); // ONE provider only for speed
 
     const t0 = Date.now();
     let result = null;
@@ -601,6 +612,19 @@ app.post('/v1/ai/chat', async (req, res) => {
         if (result) break;
       } catch (e) {
         errors.push(p + ': ' + (e.message || e));
+      }
+    }
+    // if primary failed, try one backup
+    if (!result) {
+      for (const p of order.slice(1, 2)) {
+        try {
+          if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
+          else if (p === 'groq' && c.groqKey) result = await callGroq(c.groqKey, fullPrompt);
+          else if (p === 'openrouter' && c.openrouterKey) result = await callOpenRouter(c.openrouterKey, fullPrompt);
+          if (result) break;
+        } catch (e) {
+          errors.push(p + ': ' + (e.message || e));
+        }
       }
     }
     const ms = Date.now() - t0;
