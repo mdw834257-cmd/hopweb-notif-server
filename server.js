@@ -315,40 +315,84 @@ function usageKey(uid) {
 }
 
 async function callGemini(key, prompt) {
-  // No ListModels round-trip (slow). Try 1–2 known fast models only.
-  const models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest'];
+  // Dec 2026: gemini-2.0-flash removed; use 3.8-flash first
+  const models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest', 'gemini-pro-latest'];
   let lastErr = 'Gemini failed';
   for (const model of models) {
-    try {
-      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
-      const body = {
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.3, maxOutputTokens: 3072 }
-      };
-      const r = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
-      const j = await r.json();
-      if (!r.ok) {
-        lastErr = (j.error && j.error.message) || ('Gemini HTTP ' + r.status);
-        continue;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(key);
+        const body = {
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 3072 }
+        };
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const j = await r.json();
+        if (!r.ok) {
+          lastErr = (j.error && j.error.message) || ('Gemini HTTP ' + r.status);
+          // high demand → short wait + retry same model once
+          if (/high demand|resource exhausted|429|quota/i.test(lastErr) && attempt === 0) {
+            await new Promise((res) => setTimeout(res, 1500));
+            continue;
+          }
+          break; // try next model
+        }
+        const text = (((j.candidates || [])[0] || {}).content || {}).parts;
+        const out = (text || []).map((p) => p.text || '').join('');
+        if (!out) { lastErr = 'Gemini empty'; break; }
+        return { provider: 'gemini', text: out, model: model };
+      } catch (e) {
+        lastErr = e.message || String(e);
+        break;
       }
-      const text = (((j.candidates || [])[0] || {}).content || {}).parts;
-      const out = (text || []).map((p) => p.text || '').join('');
-      if (!out) { lastErr = 'Gemini empty'; continue; }
-      return { provider: 'gemini', text: out, model: model };
-    } catch (e) {
-      lastErr = e.message || String(e);
     }
   }
   throw new Error(lastErr);
 }
 
 async function callGroq(key, prompt) {
-  // Single fastest model first — only fallback once
-  const models = ['llama-3.1-8b-instant', 'gemma2-9b-it', 'llama3-8b-8192', 'llama-3.1-70b-versatile'];
+  // Dec 2026: llama-3.1-8b / 3.3-70b / gemma2 decommissioned.
+  // Current production IDs (Groq docs): openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b
+  let models = [
+    'openai/gpt-oss-20b',
+    'openai/gpt-oss-120b',
+    'qwen/qwen3.8-27b',
+    'allam-2-7b'
+  ];
+  // Prefer live list from Groq if available
+  try {
+    const lr = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: 'Bearer ' + key }
+    });
+    const lj = await lr.json();
+    if (lr.ok && Array.isArray(lj.data)) {
+      const live = lj.data.map((m) => m.id).filter(Boolean);
+      const chatLike = live.filter((id) =>
+        /gpt-oss|qwen|llama|allam|scout|maverick|minimax|muse/i.test(id) &&
+        !/whisper|tts|guard|prompt-guard|orpheus/i.test(id)
+      );
+      if (chatLike.length) {
+        // Prefer known fast/small first
+        chatLike.sort((a, b) => {
+          const score = (n) => {
+            let s = 0;
+            if (/gpt-oss-20b/i.test(n)) s += 10;
+            if (/gpt-oss-120b/i.test(n)) s += 6;
+            if (/qwen3\.8/i.test(n)) s += 5;
+            if (/8b|20b|7b/i.test(n)) s += 3;
+            return s;
+          };
+          return score(b) - score(a);
+        });
+        models = chatLike.slice(0, 4);
+      }
+    }
+  } catch (e) {}
+
   let lastErr = 'Groq failed';
   for (const model of models) {
     try {
