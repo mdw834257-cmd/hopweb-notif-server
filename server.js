@@ -354,6 +354,16 @@ async function callGemini(key, prompt) {
   throw new Error(lastErr);
 }
 
+const AI_COOLDOWN_MS = 45000;
+function aiProviderOk(name) {
+  if (!global.__aiCooldown) global.__aiCooldown = {};
+  const until = global.__aiCooldown[name] || 0;
+  return Date.now() >= until;
+}
+function aiProviderFail(name) {
+  if (!global.__aiCooldown) global.__aiCooldown = {};
+  global.__aiCooldown[name] = Date.now() + AI_COOLDOWN_MS;
+}
 async function callGroq(key, prompt) {
   // Dec 2026: llama-3.1-8b / 3.3-70b / gemma2 decommissioned.
   // Current production IDs (Groq docs): openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b
@@ -560,14 +570,18 @@ app.post('/v1/ai/generate', async (req, res) => {
     });
 
     const errors = [];
-    for (const p of order.slice(0, 2)) {
+    if (!global.__aiCooldown) global.__aiCooldown = {};
+    const now = Date.now();
+    const cool = global.__aiCooldown;
+    for (const p of order.slice(0, 3)) {
+      if (!aiProviderOk(p)) { errors.push(p + ': cooling down'); continue; }
       try {
         if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
         else if (p === 'groq' && c.groqKey) result = await callGroq(c.groqKey, fullPrompt);
         else if (p === 'openrouter' && c.openrouterKey) result = await callOpenRouter(c.openrouterKey, fullPrompt);
         if (result) break;
       } catch (e) {
-        errors.push(p + ': ' + (e.message || e));
+        errors.push(p + ': ' + (e.message || e)); try { aiProviderFail(p); } catch (_) {}
       }
     }
 
@@ -663,6 +677,9 @@ app.post('/v1/ai/chat', async (req, res) => {
     const t0 = Date.now();
     let result = null;
     const errors = [];
+    if (!global.__aiCooldown) global.__aiCooldown = {};
+    const now = Date.now();
+    const cool = global.__aiCooldown;
     for (const p of tryOrder) {
       try {
         if (p === 'gemini' && c.geminiKey) result = await callGemini(c.geminiKey, fullPrompt);
@@ -670,7 +687,7 @@ app.post('/v1/ai/chat', async (req, res) => {
         else if (p === 'openrouter' && c.openrouterKey) result = await callOpenRouter(c.openrouterKey, fullPrompt);
         if (result) break;
       } catch (e) {
-        errors.push(p + ': ' + (e.message || e));
+        errors.push(p + ': ' + (e.message || e)); try { aiProviderFail(p); } catch (_) {}
       }
     }
     // if primary failed, try one backup
