@@ -407,7 +407,7 @@ async function callGroq(key, prompt) {
           temperature: 0.3,
           max_tokens: 3072,
           messages: [
-            { role: 'system', content: 'Expert web developer. Be brief. Full files in one code fence.' },
+            { role: 'system', content: 'You are HopWeb AI, a friendly coding assistant for a mobile website builder. Reply in the user language (Hindi or English). For casual chat, talk normally — do NOT dump code. Only give code when the user asks to build, fix, or change a website/file. When giving a full page, use ONE complete index.html in a ```html fence (inline CSS/JS preferred).' },
             { role: 'user', content: prompt }
           ]
         })
@@ -445,7 +445,7 @@ async function callOpenRouter(key, prompt) {
           temperature: 0.3,
           max_tokens: 3072,
           messages: [
-            { role: 'system', content: 'Expert web developer. Be brief. Full files in one code fence.' },
+            { role: 'system', content: 'You are HopWeb AI, a friendly coding assistant for a mobile website builder. Reply in the user language (Hindi or English). For casual chat, talk normally — do NOT dump code. Only give code when the user asks to build, fix, or change a website/file. When giving a full page, use ONE complete index.html in a ```html fence (inline CSS/JS preferred).' },
             { role: 'user', content: prompt }
           ]
         })
@@ -627,14 +627,29 @@ app.post('/v1/ai/chat', async (req, res) => {
     else if (preferred === 'auto' && c.geminiKey) preferred = 'gemini';
 
     let systemBits =
-      'HopWeb AI. Expert web dev. Be short. Put full files in one code fence.\n';
-    if (action === 'fix') systemBits += 'Fix file. Return FULL fixed file in fence.\n';
-    if (action === 'generate') systemBits += 'Generate working code in fence.\n';
-    if (projectHint) systemBits += 'Project:' + projectHint + '\n';
-    if (fileName) systemBits += 'File:' + fileName + '\n';
-    if (fileContent) systemBits += 'Content:\n' + fileContent + '\n';
+      'You are HopWeb AI inside a phone website builder app.\n' +
+      'Talk like a helpful friend. User may write Hindi, Hinglish, or English — reply in the same style.\n' +
+      'IMPORTANT: For greetings or casual talk (hi, suno, kaise ho, thanks) — reply in 1–3 short sentences. NO code blocks.\n' +
+      'Only output code when the user clearly asks to create/fix/change a website, page, HTML, CSS, or JS.\n' +
+      'When code is needed: prefer ONE complete self-contained index.html (inline <style> and <script>). Use a single ```html code fence.\n' +
+      'Do not invent multiple files unless user asks. Do not give "how to run on PC" steps — this runs inside HopWeb Preview.\n';
+    if (action === 'fix') {
+      systemBits += 'MODE=FIX: Fix the provided file. Return the FULL fixed file in one code fence.\n';
+    } else if (action === 'generate') {
+      systemBits += 'MODE=GENERATE: Build what the user asked. One complete index.html in ```html.\n';
+    } else {
+      systemBits += 'MODE=CHAT: Converse first. Code only if requested.\n';
+    }
+    if (projectHint) systemBits += 'Project name: ' + projectHint + '\n';
+    if (fileName && action !== 'chat') systemBits += 'Current file: ' + fileName + '\n';
+    if (fileContent && action !== 'chat') systemBits += 'Current file content:\n' + fileContent + '\n';
+    // For chat, only include tiny context if message seems code-related
+    if (fileContent && action === 'chat' && /code|html|css|js|fix|bug|dark|design|page|website|site|button|color|layout|3d|anim/i.test(message)) {
+      systemBits += 'Current file: ' + (fileName || 'index.html') + '\n';
+      systemBits += 'Snippet:\n' + fileContent.slice(0, 2000) + '\n';
+    }
 
-    const fullPrompt = systemBits + '\nUser: ' + message;
+    const fullPrompt = systemBits + '\nUser message: ' + message;
 
     const order = [];
     if (preferred === 'gemini' && c.geminiKey) order.push('gemini');
