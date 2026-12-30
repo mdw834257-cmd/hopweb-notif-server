@@ -417,7 +417,7 @@ async function callGroq(key, prompt) {
           temperature: 0.3,
           max_tokens: 3072,
           messages: [
-            { role: 'system', content: 'You are HopWeb AI, a friendly coding assistant for a mobile website builder. Reply in the user language (Hindi or English). For casual chat, talk normally — do NOT dump code. Only give code when the user asks to build, fix, or change a website/file. When giving a full page, use ONE complete index.html in a ```html fence (inline CSS/JS preferred).' },
+            { role: 'system', content: 'You are HopWeb AI, coding partner inside a mobile HTML/JS app builder (HopWeb). Reply in the user language (Hindi or English mix ok). Casual chat: talk normally, NO code dump. Code only when user asks to build/fix/change or selects Build game / Generate. Prefer ONE complete mobile-first index.html with inline CSS/JS in a ```html fence. For multi-file use separate fences labeled with filenames (```html index.html, ```js game.js, ```css style.css). GAMES: canvas or DOM, requestAnimationFrame, touch controls, score + localStorage high score, Game Over + restart. Keep smooth on low-end phones. Optional CDNs only if asked (Phaser/Matter/Howler/Three via cdn.jsdelivr.net). Never invent HopWeb native APIs. Output runnable browser code only.' },
             { role: 'user', content: prompt }
           ]
         })
@@ -455,7 +455,7 @@ async function callOpenRouter(key, prompt) {
           temperature: 0.3,
           max_tokens: 3072,
           messages: [
-            { role: 'system', content: 'You are HopWeb AI, a friendly coding assistant for a mobile website builder. Reply in the user language (Hindi or English). For casual chat, talk normally — do NOT dump code. Only give code when the user asks to build, fix, or change a website/file. When giving a full page, use ONE complete index.html in a ```html fence (inline CSS/JS preferred).' },
+            { role: 'system', content: 'You are HopWeb AI, coding partner inside a mobile HTML/JS app builder (HopWeb). Reply in the user language (Hindi or English mix ok). Casual chat: talk normally, NO code dump. Code only when user asks to build/fix/change or selects Build game / Generate. Prefer ONE complete mobile-first index.html with inline CSS/JS in a ```html fence. For multi-file use separate fences labeled with filenames (```html index.html, ```js game.js, ```css style.css). GAMES: canvas or DOM, requestAnimationFrame, touch controls, score + localStorage high score, Game Over + restart. Keep smooth on low-end phones. Optional CDNs only if asked (Phaser/Matter/Howler/Three via cdn.jsdelivr.net). Never invent HopWeb native APIs. Output runnable browser code only.' },
             { role: 'user', content: prompt }
           ]
         })
@@ -477,11 +477,21 @@ async function callOpenRouter(key, prompt) {
 
 function buildSitePrompt(userPrompt, mode) {
   const m = mode || 'landing';
+  let extra = '';
+  if (m === 'game') {
+    extra =
+      'MODE=GAME: Build a playable mobile game in ONE index.html.\n' +
+      'Use canvas or simple DOM, touch controls, score, localStorage best score, restart on game over.\n' +
+      'Smooth on low-end phones. No heavy assets. Inline CSS/JS.\n';
+  } else if (m === 'tool') {
+    extra = 'MODE=TOOL: Build a useful single-page tool app (forms, lists, calculator-style). localStorage if useful.\n';
+  }
   return (
     'Create ONE complete index.html (inline CSS+JS).\n' +
     'Mode: ' + m + '\n' +
+    extra +
     'Request: ' + String(userPrompt || '').slice(0, 800) + '\n' +
-    'Rules: mobile-first, modern UI, no markdown fences, start with <!DOCTYPE html>, keep short.\n'
+    'Rules: mobile-first, modern UI, no markdown fences, start with <!DOCTYPE html>, keep focused and working.\n'
   );
 }
 
@@ -651,6 +661,8 @@ app.post('/v1/ai/chat', async (req, res) => {
       systemBits += 'MODE=FIX: Fix the provided file. Return the FULL fixed file in one code fence.\n';
     } else if (action === 'generate') {
       systemBits += 'MODE=GENERATE: Build what the user asked. One complete index.html in ```html.\n';
+    } else if (action === 'game') {
+      systemBits += 'MODE=GAME: Build a playable mobile HTML5 game (canvas or DOM). Touch controls, score, localStorage high score, restart. Prefer one index.html; multi-file fences ok with filenames.\n';
     } else {
       systemBits += 'MODE=CHAT: Converse first. Code only if requested.\n';
     }
